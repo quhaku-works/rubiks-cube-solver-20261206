@@ -1104,7 +1104,21 @@ function createSearch(facelets: string) {
     return used;
   }
 
-  return {open, advance, advanceView, endgame, h0,
+  const improvementLanes: typeof lanes = [];
+  function stats() {
+    let jobsDone = 0;
+    let jobsTotal = 0;
+    for (let index = 0; index < views.length; index++) {
+      // Phase A has cleared the shallow lanes. Keep the improvement lane's progress after advance releases it.
+      const lane = improvementLanes[index] ??= lanes[index] ?? createLane(views[index], true);
+      if (!exhausted[index] && bestLength > 15) lanes[index] ??= lane;
+      jobsTotal += lane.jobs.length;
+      jobsDone += exhausted[index] ? lane.jobs.length : lane.next;
+    }
+    return {bestLength, jobsDone, jobsTotal, exhausted: !exhausted.includes(0)};
+  }
+
+  return {open, advance, advanceView, endgame, h0, stats,
     get moves() {return best;},
     active(target: number) {return bestLength > target && exhausted.includes(0);}};
 }
@@ -1113,6 +1127,13 @@ export {createSearch, probeSolved, solvedMitm, decode, solved, solvedBy, next1, 
   product, turns, corners, edges, faces, normals, stickerIndex, viewsOf, rotateCube};
 
 function main() {
+const TOTAL = 265_000_000;
+const SLICE0 = 4_000_000;
+const SLICE_MAX = 32_000_000;
+const ROUND_BUDGET = 36_000_000;
+const COVERAGE_BUDGET = 40_000_000;
+const SMOOTH_UNITS = 2_000_000;
+const SMOOTH_JOBS = 50;
 const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const searches = Array.from({length: 10}, (_, index) => {
@@ -1163,38 +1184,38 @@ for (const {search} of ranked) {
   work += search.endgame(Math.min(300_000, SET_BUDGET - work));
 }
 writeChangedSolutions();
-for (const target of [17, 15]) {
-  measurements.publish({phase: 'target-' + target, phase1Moves, phase2Moves, work});
-  for (let slice = 2_000_000; work < SET_BUDGET; slice = Math.min(16_000_000, slice * 2)) {
-    const before = work;
-    for (const {search} of ranked) {
-      if (!search.active(target)) continue;
-      work += search.advance(Math.min(slice, SET_BUDGET - work), target);
-      if (work === SET_BUDGET) break;
+const phaseBUnits = searches.map(() => 0);
+const activeAt18 = searches.filter(({search}) => search.active(15) && search.moves.length === 18).length;
+const broadRounds = activeAt18 >= 3 ? 3 : 0;
+const branch = broadRounds ? 'broad' : 'direct';
+measurements.publish({phase: 'race-start', phase1Moves, phase2Moves, work, activeAt18, branch});
+let racingSlice = broadRounds ? SLICE0 * 2 : SLICE0;
+for (let roundIndex = 0; work < TOTAL; roundIndex++) {
+  const active = searches.filter(({search}) => search.active(15));
+  if (active.length === 0) break;
+  const broad = roundIndex < broadRounds;
+  const slice = broad ? SLICE0 : racingSlice;
+  const round = broad ? active : active.map(({index, search}) => {
+    const {bestLength, jobsDone, jobsTotal} = search.stats();
+    const estRemaining = (jobsTotal - jobsDone) * (phaseBUnits[index] + SMOOTH_UNITS) / (jobsDone + SMOOTH_JOBS);
+    return {index, search, bestLength, estRemaining};
+  }).sort((a, b) => b.bestLength - a.bestLength || a.estRemaining - b.estRemaining || a.index - b.index);
+  const roundStart = work;
+  let roundEnd = Math.min(TOTAL, roundStart + (broad ? COVERAGE_BUDGET : ROUND_BUDGET));
+  for (const {index, search} of round) {
+    if (work === roundEnd) {
+      if (roundIndex !== 0 || broad || work === TOTAL) break;
+      roundEnd = Math.min(TOTAL, roundStart + COVERAGE_BUDGET);
     }
-    if (before === work) break;
+    const used = search.advance(Math.min(slice, roundEnd - work), 15);
+    phaseBUnits[index] += used;
+    work += used;
   }
   writeChangedSolutions();
+  if (work === roundStart) break;
+  if (!broad) racingSlice = Math.min(SLICE_MAX, racingSlice * 2);
 }
 measurements.publish({phase: 'search-end', phase1Moves, phase2Moves, work});
-writeChangedSolutions();
-
-// Continue the saved lanes only while a cube still needs an 18-move solution.
-const postBudget = 40_000_000;
-let remaining = postBudget;
-while (remaining > 0) {
-  const before = remaining;
-  for (const {search} of ranked) {
-    if (!search.active(18)) continue;
-    remaining -= search.advance(Math.min(2_000_000, remaining), 18);
-    if (remaining === 0) break;
-  }
-  writeChangedSolutions();
-  if (remaining === before) break;
-}
-if (remaining < postBudget) {
-  measurements.publish({phase: 'post-pass-end', work: work + postBudget - remaining});
-}
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) main();
