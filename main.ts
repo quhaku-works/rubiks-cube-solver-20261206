@@ -1,4 +1,4 @@
-import {mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync} from 'node:fs';
+import {closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeSync} from 'node:fs';
 import {join, sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {channel} from 'node:diagnostics_channel';
@@ -49,7 +49,7 @@ function decoder(names) {
     locations.forEach((indices, i) => {
       const code = indices.map((index) => facelets[index]).join('');
       const piece = pieces.get(code);
-      if (!piece) throw new Error('Invalid cubie: ' + code);
+      if (!piece) throw new Error('Invalid cubie');
       [permutation[i], orientation[i]] = piece;
     });
     return [permutation, orientation];
@@ -289,7 +289,6 @@ const SYMMETRIES = 16;
 const sliceSize = sliceMasks.length;
 const edgeSize = 2048 * sliceSize;
 const userDepth = 9;
-const packed = true;
 
 function orbitTransitions(
   size: number,
@@ -367,12 +366,12 @@ function stabilizerTwists(mask: number) {
 
 let wasmAxisBound: (depth: number, co: number, code: number) => number;
 const {exports: kernel} = new WebAssembly.Instance(
-  new WebAssembly.Module(readFileSync(new URL('./solver5.wasm', import.meta.url))), {
+  new WebAssembly.Module(readFileSync(new URL('./solver18.wasm', import.meta.url))), {
     env: {axis_bound: (depth: number, co: number, code: number) => wasmAxisBound(depth, co, code)},
   });
 let wasmOffset = Number((kernel.__heap_base as WebAssembly.Global).value);
 const wasmMemory = kernel.memory as WebAssembly.Memory;
-wasmMemory.grow(2560);
+wasmMemory.grow(3712);
 function allocateWasm(bytes: number) {
   const start = wasmOffset;
   wasmOffset += (bytes + 3) & ~3;
@@ -404,28 +403,27 @@ function copyTiePointers(ties: (Uint16Array | null)[]) {
 const queuePointer = allocateWasm(8_000_000 * 4);
 const buildQueue = new Uint32Array(wasmMemory.buffer, queuePointer, 8_000_000);
 
-function buildDistances(orbits: ReturnType<typeof orbitTransitions>, depthLimit: number, usePacked: boolean) {
+function buildDistances(orbits: ReturnType<typeof orbitTransitions>, depthLimit: number) {
   const total = orbits.stabilizers.length * TWISTS;
-  const bytes = usePacked ? Math.ceil(total / 2) : total;
-  const distPointer = allocateWasm(bytes);
-  const dist = new Uint8Array(wasmMemory.buffer, distPointer, bytes);
+  const distPointer = allocateWasm(total);
+  const dist = new Uint8Array(wasmMemory.buffer, distPointer, total);
   dist.fill(0);
   const mark = wasmOffset;
-  const rowMoves = Uint32Array.from(orbits.transitions, key => ((key >>> 4) * TWISTS << 4) | (key & 15));
+  const rowMoves = Uint32Array.from(orbits.transitions, key => {
+    const row = key >>> 4;
+    const stabilizer = orbits.stabilizers[row];
+    return (row << 5) | (stabilizer & (stabilizer - 1) ? 16 : 0) | (key & 15);
+  });
   const ties = copyTiePointers(Array.from(orbits.stabilizers, mask =>
     mask & (mask - 1) ? stabilizerTwists(mask) : null));
   const layersPointer = allocateWasm((depthLimit + 1) * 4);
   const config = copyToWasm(Uint32Array.of(distPointer, queuePointer, copyToWasm(rowMoves),
     copyToWasm(movedTwist), copyToWasm(ties), layersPointer));
   const distances = kernel.distances as (...args: number[]) => void;
-  distances(config, orbits.root * TWISTS, total, depthLimit, Number(usePacked));
+  distances(config, orbits.root * TWISTS, total, depthLimit);
   const layers = Array.from(new Uint32Array(wasmMemory.buffer, layersPointer, depthLimit + 1));
   wasmOffset = mark;
   return {dist, layers};
-}
-
-function readCode(dist: Uint8Array, key: number, packed: boolean) {
-  return packed ? (dist[key >>> 1] >>> ((key & 1) << 2)) & 15 : dist[key];
 }
 
 function axisLower(a: number, b: number, c: number, radius: number) {
@@ -434,9 +432,9 @@ function axisLower(a: number, b: number, c: number, radius: number) {
   return maximum - 1 + Number(a > 1 && a === b && b === c);
 }
 
-const subgroup = buildDistances(edgeOrbits, Math.min(9, userDepth), packed);
+const subgroup = buildDistances(edgeOrbits, Math.min(9, userDepth));
 
-const corner = buildDistances(cornerOrbits, 12, false);
+const corner = buildDistances(cornerOrbits, 12);
 if (corner.layers.length !== 13 || corner.layers.at(-1) !== 0) throw new Error('Unexpected corner diameter');
 
 const combinationIndex = new Int8Array(256).fill(-1);
@@ -473,20 +471,20 @@ const edgeTies = Array.from(edgeOrbits.stabilizers, mask => mask & (mask - 1) ? 
 const cornerTies = Array.from(cornerOrbits.stabilizers, mask => mask & (mask - 1) ? stabilizerTwists(mask) : null);
 
 function coordinateCode(co: number, state: number, orbits: typeof edgeOrbits,
-  ties: typeof edgeTies, distances: Uint8Array, usePacked: boolean) {
+  ties: typeof edgeTies, distances: Uint8Array) {
   const encoded = orbits.canonical[state];
   const row = encoded >>> 4;
   const rotated = axisSymmetries[encoded & 15].co[co];
   const tie = ties[row];
-  return readCode(distances, row * TWISTS + (tie ? tie[rotated] : rotated), usePacked);
+  return distances[row * TWISTS + (tie ? tie[rotated] : rotated)];
 }
 
 function g1Code(co: number, eo: number, sl: number) {
-  return coordinateCode(co, eo * sliceSize + sl, edgeOrbits, edgeTies, subgroup.dist, packed);
+  return coordinateCode(co, eo * sliceSize + sl, edgeOrbits, edgeTies, subgroup.dist);
 }
 
 function cornersLower(co: number, cp: number) {
-  return coordinateCode(co, cp, cornerOrbits, cornerTies, corner.dist, false) - 1;
+  return coordinateCode(co, cp, cornerOrbits, cornerTies, corner.dist) - 1;
 }
 
 const edgeComb = new Uint8Array(40320);
@@ -500,7 +498,7 @@ for (let i = 0; i < edgeComb.length; i++) {
 
 const PHASE1_CREDIT = 3_600_000;
 const SHALLOW_CREDIT = 1_200_000;
-const FIRST_SOLUTION_RESERVE = 8_000_000;
+const FIRST_SOLUTION_RESERVE = 1_000_000;
 const SET_BUDGET = 200_000_000;
 const MAX_SPLIT = 14;
 const PRE_DEPTH = 3;
@@ -598,12 +596,26 @@ function projectAll(cube: Cube, coords: Int32Array) {
   coords[9] = permutationRank(cube.cp, 0, 8);
 }
 
-const wasmTies = copyTiePointers(edgeTies);
+// Fold each row's stabilizer into the code table once. JavaScript's
+// coordinateCode still reads its original representative in each orbit.
+const stabilizedRow = new Uint8Array(TWISTS);
+for (const [row, ties] of edgeTies.entries()) {
+  if (!ties) continue;
+  const base = row * TWISTS;
+  for (let co = 0; co < TWISTS; co++) {
+    stabilizedRow[co] = subgroup.dist[base + ties[co]];
+  }
+  subgroup.dist.set(stabilizedRow, base);
+}
+const subgroupBases = Uint32Array.from(edgeOrbits.canonical,
+  value => ((value >>> 4) * TWISTS << 4) | (value & 15));
+
+
 const wasmPointer = (table: ArrayBufferView) => table.buffer === wasmMemory.buffer ? table.byteOffset : copyToWasm(table);
 const wasmConfig = copyToWasm(Uint32Array.from([
-  twist, flip, slice, twistSlice, flipSlice, edgeOrbits.canonical,
+  twist, flip, slice, twistSlice, flipSlice, subgroupBases,
   Uint16Array.from({length: 2187 * 16}, (_, i) => axisSymmetries[i % 16].co[i >>> 4]),
-  wasmTies, subgroup.dist, descendTwistSlice, descendFlipSlice, Uint32Array.from(phase1Masks),
+  new Uint8Array(wasmMemory.buffer, 0, 0), subgroup.dist, descendTwistSlice, descendFlipSlice, Uint32Array.from(phase1Masks),
   cornerOrbits.canonical, copyTiePointers(cornerTies), corner.dist, fullCornerPerm,
   Uint32Array.from(axisMoves[1]), Uint32Array.from(axisMoves[2]),
 ], wasmPointer));
@@ -803,7 +815,7 @@ function probeSolved(root: Cube, length: number, credit: number, lookup = true) 
   return {used, solution};
 }
 
-function createSearch(facelets: string) {
+function createSearch(facelets: string, onAdopt?: (moves: number[]) => void) {
   const root = decode(facelets);
   const coords = new Int32Array(10);
   projectAll(root, coords);
@@ -908,8 +920,7 @@ function createSearch(facelets: string) {
     let savedLeaf = pending1[split] === -1;
     if (savedLeaf) {
       for (let depth = 0; depth < split; depth++) {
-        const choices = pending1[depth];
-        wasmState[15 + depth] = 31 - Math.clz32(choices & -choices);
+        wasmState[15 + depth] = (pending1[depth] >>> 18) & 31;
       }
     }
     while (true) {
@@ -1049,9 +1060,11 @@ function createSearch(facelets: string) {
     if (candidate.length >= bestLength) return;
     best = candidate;
     bestLength = best.length;
+    if (onAdopt) onAdopt(best);
   }
+  if (solvedBy(root, [])) { bestLength = 0; if (onAdopt) onAdopt(best); }
 
-  function open(credit: number) {
+  function open(credit: number, allowance: number = credit + FIRST_SOLUTION_RESERVE * 3) {
     const start = cubeWork;
     const shallow = Math.min(credit, SHALLOW_CREDIT);
     for (let index = 0; index < lanes.length; index++) advanceView(index, Math.floor(shallow / lanes.length));
@@ -1080,7 +1093,45 @@ function createSearch(facelets: string) {
       pendingLength = 0;
       run({item: views[0], depth}, end - cubeWork);
     }
-    if (bestLength === 31) throw new Error('First-solution reserve exhausted');
+    if (bestLength === 31) finish(Math.min(allowance, credit + FIRST_SOLUTION_RESERVE * 3) - (cubeWork - start));
+    // Unresolved after the fallback allowance: return without throwing so
+    // later cases still receive answers; advance() may complete it later.
+    return cubeWork - start;
+  }
+
+  let fallbackView = 0;
+  let fallbackDepth = -1;
+  let fallbackStarted = false;
+  const fallbackPending1 = new Int32Array(MAX_SPLIT + 1);
+  const fallbackPending2 = new Int32Array(path.length);
+  let fallbackPendingLength = 0;
+  function finish(allowance: number) {
+    if (bestLength !== 31) return 0;
+    const start = cubeWork;
+    const fallbackEnd = cubeWork + Math.max(0, allowance);
+    const savedPending1 = pending1;
+    const savedPending2 = pending2;
+    const savedPendingLength = pendingLength;
+    pending1 = fallbackPending1;
+    pending2 = fallbackPending2;
+    pendingLength = fallbackPendingLength;
+    while (fallbackView < views.length && bestLength === 31 && cubeWork < fallbackEnd) {
+      const view = views[fallbackView];
+      if (fallbackDepth < view.lower) { fallbackDepth = view.lower; fallbackStarted = false; }
+      if (fallbackDepth > MAX_SPLIT) { fallbackView++; fallbackDepth = -1; fallbackStarted = false; continue; }
+      if (!fallbackStarted) {
+        pending1.fill(0);
+        pending2.fill(0);
+        pendingLength = 0;
+        fallbackStarted = true;
+      }
+      run({item: view, depth: fallbackDepth}, fallbackEnd - cubeWork);
+      if (!paused) { fallbackDepth++; fallbackStarted = false; }
+    }
+    fallbackPendingLength = pendingLength;
+    pending1 = savedPending1;
+    pending2 = savedPending2;
+    pendingLength = savedPendingLength;
     return cubeWork - start;
   }
 
@@ -1118,8 +1169,9 @@ function createSearch(facelets: string) {
     return {bestLength, jobsDone, jobsTotal, exhausted: !exhausted.includes(0)};
   }
 
-  return {open, advance, advanceView, endgame, h0, stats,
+  return {open, finish, advance, advanceView, endgame, h0, stats,
     get moves() {return best;},
+    get solved() {return bestLength !== 31;},
     active(target: number) {return bestLength > target && exhausted.includes(0);}};
 }
 
@@ -1127,41 +1179,164 @@ export {createSearch, probeSolved, solvedMitm, decode, solved, solvedBy, next1, 
   product, turns, corners, edges, faces, normals, stickerIndex, viewsOf, rotateCube};
 
 function main() {
-const TOTAL = 265_000_000;
-const SLICE0 = 4_000_000;
-const SLICE_MAX = 32_000_000;
-const ROUND_BUDGET = 36_000_000;
-const COVERAGE_BUDGET = 40_000_000;
+const TOTAL = 62_000_000;
+const SLICE0 = 500_000;
+const SLICE_MAX = 4_000_000;
+const ROUND_BUDGET = 6_000_000;
+const COVERAGE_BUDGET = 6_000_000;
 const SMOOTH_UNITS = 2_000_000;
 const SMOOTH_JOBS = 50;
 const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+function readFacelets(id: string) {
+  const invalid = () => { throw new Error(id); };
+  try {
+    return readFaceletsChecked(id, invalid);
+  } catch (error) {
+    if (error instanceof Error && error.message === id) throw error;
+    invalid();
+  }
+}
+function readFaceletsChecked(id: string, invalid: () => never) {
+  const rootFd = openSync(inputDir,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | constants.O_DIRECTORY);
+  let caseFd;
+  let fd;
+  try {
+    if (!fstatSync(rootFd).isDirectory()) invalid();
+    caseFd = openSync('/proc/self/fd/' + rootFd + '/' + id,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | constants.O_DIRECTORY);
+    if (!fstatSync(caseFd).isDirectory()) invalid();
+    fd = openSync('/proc/self/fd/' + caseFd + '/cube.txt',
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    if (caseFd !== undefined) closeSync(caseFd);
+    closeSync(rootFd);
+    throw error;
+  }
+  closeSync(caseFd);
+  closeSync(rootFd);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > 4096) invalid();
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      const chunk = Buffer.alloc(1024);
+      const read = readSync(fd, chunk, 0, chunk.length, null);
+      if (read === 0) break;
+      total += read;
+      if (total > 4096) invalid();
+      chunks.push(chunk.subarray(0, read));
+    }
+    const facelets = Buffer.concat(chunks).toString('utf8').trim();
+    if (facelets.length !== 54 || !/^[URFDLB]{54}$/.test(facelets)) invalid();
+    if ([4, 13, 22, 31, 40, 49].some((at, face) => facelets[at] !== faces[face])) invalid();
+    let cube;
+    try { cube = decode(facelets); } catch { invalid(); }
+    const permutationParity = (perm: Uint8Array) => {
+      const seen = new Set(perm);
+      if (seen.size !== perm.length) invalid();
+      let parity = 0;
+      for (let i = 0; i < perm.length; i++)
+        for (let j = i + 1; j < perm.length; j++) if (perm[i] > perm[j]) parity ^= 1;
+      return parity;
+    };
+    if (cube.co.reduce((sum, value) => sum + value, 0) % 3 !== 0) invalid();
+    if (cube.eo.reduce((sum, value) => sum + value, 0) % 2 !== 0) invalid();
+    if (permutationParity(cube.cp) !== permutationParity(cube.ep)) invalid();
+    return facelets;
+  } finally {
+    closeSync(fd);
+  }
+}
+const lastWritten = Array.from({length: 10}, () => -1);
+let stagingCounter = 0;
 const searches = Array.from({length: 10}, (_, index) => {
   const id = 'i' + String(index + 1).padStart(3, '0');
-  const facelets = readFileSync(join(inputDir, id, 'cube.txt'), 'utf8').trim();
-  return {id, index, search: createSearch(facelets)};
+  const search = createSearch(readFacelets(id), (moves) => {
+    if (moves.length === lastWritten[index]) return;
+    writeSolution(id, moves);
+    lastWritten[index] = moves.length;
+  });
+  return {id, index, search};
 });
 
 function writeSolution(id: string, solution: number[]) {
-  const moves = solution.map(m => faces[moveFaces[m]] + ['', '2', "'"][m % 3]);
-  const caseDir = join(outputDir, id);
-  mkdirSync(caseDir, {recursive: true});
-  const outputPath = realpathSync(outputDir);
-  const casePath = realpathSync(caseDir);
-  const outputPrefix = outputPath.endsWith(sep) ? outputPath : outputPath + sep;
-  if (casePath === outputPath || !casePath.startsWith(outputPrefix)) {
-    throw new Error('Case directory is outside the output directory');
+  try {
+    writeSolutionChecked(id, solution);
+  } catch {
+    throw new Error(id);
   }
-  const temporaryPath = join(casePath, 'solution.txt.tmp');
-  try { unlinkSync(temporaryPath); } catch {}
-  writeFileSync(temporaryPath, moves.join(' ') + '\n', {flag: 'wx'});
-  renameSync(temporaryPath, join(casePath, 'solution.txt'));
 }
-const lastWritten = searches.map(() => -1);
+function writeSolutionChecked(id: string, solution: number[]) {
+  const moves = solution.map(m => faces[moveFaces[m]] + ['', '2', "'"][m % 3]);
+  const outputFd = openSync(outputDir,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | constants.O_DIRECTORY);
+  let caseFd;
+  try {
+    if (!fstatSync(outputFd).isDirectory()) throw new Error('Case directory is outside the output directory');
+    const caseViaRoot = '/proc/self/fd/' + outputFd + '/' + id;
+    mkdirSync(caseViaRoot, {recursive: true});
+    caseFd = openSync(caseViaRoot,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | constants.O_DIRECTORY);
+    if (!fstatSync(caseFd).isDirectory()) throw new Error('Case directory is outside the output directory');
+    const casePath = '/proc/self/fd/' + caseFd;
+    const stagingName = '.staging-' + process.pid + '-' + stagingCounter++;
+    mkdirSync(casePath + '/' + stagingName);
+    const stagingFd = openSync(casePath + '/' + stagingName,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | constants.O_DIRECTORY);
+    try {
+      if (!fstatSync(stagingFd).isDirectory()) throw new Error('Staging directory is outside the output directory');
+      const stagingPath = '/proc/self/fd/' + stagingFd;
+      const temporaryPath = stagingPath + '/solution.txt.tmp';
+      const payload = Buffer.from(moves.join(' ') + '\n', 'utf8');
+      const fd = openSync(temporaryPath, 'wx');
+      const ownedInode = fstatSync(fd).ino;
+      const cleanupStaging = () => {
+        try {
+          if (lstatSync(temporaryPath).ino === ownedInode) unlinkSync(temporaryPath);
+        } catch {}
+        try { rmdirSync(casePath + '/' + stagingName); } catch {}
+      };
+      try {
+        let written = 0;
+        while (written < payload.length) {
+          const count = writeSync(fd, payload, written, payload.length - written, written);
+          if (count <= 0) throw new Error('Short write');
+          written += count;
+        }
+        if (fstatSync(fd).size !== payload.length) throw new Error('Short write');
+      } catch (error) {
+        closeSync(fd);
+        cleanupStaging();
+        throw error;
+      }
+      closeSync(fd);
+      if (lstatSync(temporaryPath).ino !== ownedInode) {
+        cleanupStaging();
+        throw new Error('Staging file was replaced');
+      }
+      try {
+        renameSync(temporaryPath, casePath + '/solution.txt');
+      } catch (error) {
+        cleanupStaging();
+        throw error;
+      }
+      try { rmdirSync(casePath + '/' + stagingName); } catch {}
+    } finally {
+      closeSync(stagingFd);
+    }
+  } finally {
+    if (caseFd !== undefined) closeSync(caseFd);
+    closeSync(outputFd);
+  }
+}
 function writeChangedSolutions() {
   for (const {id, index, search} of searches) {
+    if (!search.solved) continue;
     const moves = search.moves;
-    if (moves.length === 0 || moves.length === lastWritten[index]) continue;
+    if (moves.length === lastWritten[index]) continue;
     writeSolution(id, moves);
     lastWritten[index] = moves.length;
   }
@@ -1170,18 +1345,23 @@ function writeChangedSolutions() {
 let work = 0;
 measurements.publish({phase: 'opening-start', phase1Moves, phase2Moves});
 for (const [index, {search}] of searches.entries()) {
-  const credit = Math.min(PHASE1_CREDIT, SET_BUDGET - work - FIRST_SOLUTION_RESERVE * (searches.length - index));
-  work += search.open(credit);
+  const unresolvedEarlier = searches.slice(0, index).filter(({search: earlier}) => !earlier.solved).length;
+  const protectedCases = unresolvedEarlier + (searches.length - index);
+  const credit = Math.min(PHASE1_CREDIT, TOTAL - work - FIRST_SOLUTION_RESERVE * protectedCases);
+  const allowance = TOTAL - work - FIRST_SOLUTION_RESERVE * (protectedCases - 1);
+  work += search.open(Math.max(0, credit), allowance);
+  writeChangedSolutions();
 }
-writeChangedSolutions();
 const byH0 = (a: typeof searches[number], b: typeof searches[number]) =>
   a.search.h0 - b.search.h0 || a.index - b.index;
 
 const ranked = searches.slice().sort(byH0);
+const unresolvedCount = () => searches.filter(({search}) => !search.solved).length;
+const improvementCap = () => TOTAL - FIRST_SOLUTION_RESERVE * unresolvedCount();
 measurements.publish({phase: 'endgame-start', phase1Moves, phase2Moves, work});
 for (const {search} of ranked) {
-  if (work >= SET_BUDGET) break;
-  work += search.endgame(Math.min(300_000, SET_BUDGET - work));
+  if (work >= improvementCap()) break;
+  work += search.endgame(Math.min(300_000, improvementCap() - work));
 }
 writeChangedSolutions();
 const phaseBUnits = searches.map(() => 0);
@@ -1190,7 +1370,7 @@ const broadRounds = activeAt18 >= 3 ? 3 : 0;
 const branch = broadRounds ? 'broad' : 'direct';
 measurements.publish({phase: 'race-start', phase1Moves, phase2Moves, work, activeAt18, branch});
 let racingSlice = broadRounds ? SLICE0 * 2 : SLICE0;
-for (let roundIndex = 0; work < TOTAL; roundIndex++) {
+for (let roundIndex = 0; work < improvementCap(); roundIndex++) {
   const active = searches.filter(({search}) => search.active(15));
   if (active.length === 0) break;
   const broad = roundIndex < broadRounds;
@@ -1201,11 +1381,11 @@ for (let roundIndex = 0; work < TOTAL; roundIndex++) {
     return {index, search, bestLength, estRemaining};
   }).sort((a, b) => b.bestLength - a.bestLength || a.estRemaining - b.estRemaining || a.index - b.index);
   const roundStart = work;
-  let roundEnd = Math.min(TOTAL, roundStart + (broad ? COVERAGE_BUDGET : ROUND_BUDGET));
+  let roundEnd = Math.min(improvementCap(), roundStart + (broad ? COVERAGE_BUDGET : ROUND_BUDGET));
   for (const {index, search} of round) {
     if (work === roundEnd) {
-      if (roundIndex !== 0 || broad || work === TOTAL) break;
-      roundEnd = Math.min(TOTAL, roundStart + COVERAGE_BUDGET);
+      if (roundIndex !== 0 || broad || work === improvementCap()) break;
+      roundEnd = Math.min(improvementCap(), roundStart + COVERAGE_BUDGET);
     }
     const used = search.advance(Math.min(slice, roundEnd - work), 15);
     phaseBUnits[index] += used;
@@ -1215,7 +1395,23 @@ for (let roundIndex = 0; work < TOTAL; roundIndex++) {
   if (work === roundStart) break;
   if (!broad) racingSlice = Math.min(SLICE_MAX, racingSlice * 2);
 }
+const unresolved = searches.filter(({search}) => !search.solved);
+for (const [position, {search}] of unresolved.entries()) {
+  const allowance = Math.max(0, TOTAL - work - FIRST_SOLUTION_RESERVE * (unresolved.length - position - 1));
+  work += search.finish(allowance);
+  writeChangedSolutions();
+}
+for (const {id, search} of searches) {
+  if (!search.solved) throw new Error(id);
+}
 measurements.publish({phase: 'search-end', phase1Moves, phase2Moves, work});
 }
 
-if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) main();
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    main();
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : 'Entry failed');
+    process.exit(1);
+  }
+}
