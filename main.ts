@@ -1,4 +1,4 @@
-import {closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeSync} from 'node:fs';
+import {closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeSync, type BigIntStats} from 'node:fs';
 import {join, sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {channel} from 'node:diagnostics_channel';
@@ -840,6 +840,7 @@ function createSearch(facelets: string, onAdopt?: (moves: number[]) => void) {
   let pending2: Int32Array;
   let pendingLength: number;
   let paused = false;
+  let stopOnFirstSolve = false;
   // Only materialize permutations on branches that reach phase two.
   const cornerPath = Array.from({ length: MAX_SPLIT + 1 }, () => new Uint8Array(8));
   const edgePath = Array.from({ length: MAX_SPLIT + 1 }, () => new Uint8Array(12));
@@ -943,6 +944,7 @@ function createSearch(facelets: string, onAdopt?: (moves: number[]) => void) {
       }
       syncPath(split);
       completePhase1(split ? moveFaces[path[split - 1]] : 6);
+      if (stopOnFirstSolve && bestLength !== 31) { paused = false; break; }
       wasmState[split] = 0xffffffff;
       if (paused) break;
       savedLeaf = false;
@@ -1066,12 +1068,13 @@ function createSearch(facelets: string, onAdopt?: (moves: number[]) => void) {
 
   function open(credit: number, allowance: number = credit + FIRST_SOLUTION_RESERVE * 3) {
     const start = cubeWork;
-    const shallow = Math.min(credit, SHALLOW_CREDIT);
+    const allowanceCap = Math.max(0, allowance);
+    const shallow = Math.min(credit, SHALLOW_CREDIT, allowanceCap);
     for (let index = 0; index < lanes.length; index++) advanceView(index, Math.floor(shallow / lanes.length));
     lanes.fill(undefined);
     exhausted.fill(0);
     if (bestLength !== 31) {
-      const end = start + credit;
+      const end = start + Math.min(credit, allowanceCap);
       for (let depth = 11; credit > SHALLOW_CREDIT && depth <= 12 && bestLength > 15 && cubeWork < end; depth++) {
         for (const item of views) {
           if (bestLength <= 15 || cubeWork >= end) break;
@@ -1084,15 +1087,10 @@ function createSearch(facelets: string, onAdopt?: (moves: number[]) => void) {
       }
       return cubeWork - start;
     }
-    pending1 = new Int32Array(MAX_SPLIT + 1);
-    pending2 = new Int32Array(path.length);
-    const end = cubeWork + FIRST_SOLUTION_RESERVE;
-    for (let depth = views[0].lower; depth <= MAX_SPLIT && bestLength === 31 && cubeWork < end; depth++) {
-      pending1.fill(0);
-      pending2.fill(0);
-      pendingLength = 0;
-      run({item: views[0], depth}, end - cubeWork);
-    }
+    // The scheduler's allowance preserves FIRST_SOLUTION_RESERVE for every other
+    // unresolved case. Cap the first slice by the remaining allowance and return
+    // actual work so unused rescue credit goes back to the pool on the first solve.
+    finish(Math.min(FIRST_SOLUTION_RESERVE, Math.max(0, allowance - (cubeWork - start))));
     if (bestLength === 31) finish(Math.min(allowance, credit + FIRST_SOLUTION_RESERVE * 3) - (cubeWork - start));
     // Unresolved after the fallback allowance: return without throwing so
     // later cases still receive answers; advance() may complete it later.
@@ -1115,23 +1113,28 @@ function createSearch(facelets: string, onAdopt?: (moves: number[]) => void) {
     pending1 = fallbackPending1;
     pending2 = fallbackPending2;
     pendingLength = fallbackPendingLength;
-    while (fallbackView < views.length && bestLength === 31 && cubeWork < fallbackEnd) {
-      const view = views[fallbackView];
-      if (fallbackDepth < view.lower) { fallbackDepth = view.lower; fallbackStarted = false; }
-      if (fallbackDepth > MAX_SPLIT) { fallbackView++; fallbackDepth = -1; fallbackStarted = false; continue; }
-      if (!fallbackStarted) {
-        pending1.fill(0);
-        pending2.fill(0);
-        pendingLength = 0;
-        fallbackStarted = true;
+    stopOnFirstSolve = true;
+    try {
+      while (fallbackView < views.length && bestLength === 31 && cubeWork < fallbackEnd) {
+        const view = views[fallbackView];
+        if (fallbackDepth < view.lower) { fallbackDepth = view.lower; fallbackStarted = false; }
+        if (fallbackDepth > MAX_SPLIT) { fallbackView++; fallbackDepth = -1; fallbackStarted = false; continue; }
+        if (!fallbackStarted) {
+          pending1.fill(0);
+          pending2.fill(0);
+          pendingLength = 0;
+          fallbackStarted = true;
+        }
+        run({item: view, depth: fallbackDepth}, fallbackEnd - cubeWork);
+        if (!paused) { fallbackDepth++; fallbackStarted = false; }
       }
-      run({item: view, depth: fallbackDepth}, fallbackEnd - cubeWork);
-      if (!paused) { fallbackDepth++; fallbackStarted = false; }
+    } finally {
+      stopOnFirstSolve = false;
+      fallbackPendingLength = pendingLength;
+      pending1 = savedPending1;
+      pending2 = savedPending2;
+      pendingLength = savedPendingLength;
     }
-    fallbackPendingLength = pendingLength;
-    pending1 = savedPending1;
-    pending2 = savedPending2;
-    pendingLength = savedPendingLength;
     return cubeWork - start;
   }
 
@@ -1177,6 +1180,79 @@ function createSearch(facelets: string, onAdopt?: (moves: number[]) => void) {
 
 export {createSearch, probeSolved, solvedMitm, decode, solved, solvedBy, next1, moveFaces,
   product, turns, corners, edges, faces, normals, stickerIndex, viewsOf, rotateCube};
+
+let stagingRoot: {fd: number; ino: bigint; dev: bigint; uid: bigint; name: string; outputFd: number} | undefined;
+
+function getStagingRoot(outputDir: string) {
+  if (stagingRoot) return stagingRoot;
+  const uid = BigInt(process.getuid());
+  const outputFd = openSync(outputDir,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | constants.O_DIRECTORY);
+  const name = '.staging-' + process.pid;
+  const rootPath = '/proc/self/fd/' + outputFd + '/' + name;
+  let fd: number | undefined;
+  let ownedRoot: BigIntStats | undefined;
+  try {
+    if (!fstatSync(outputFd, {bigint: true}).isDirectory()) throw new Error('Invalid output directory');
+    // The runner gives this process a fresh 0777 output mount with a single writer.
+    // The same UID is one principal. Verify ownership on pinned fds and reject name mismatches.
+    mkdirSync(rootPath, {mode: 0o700});
+    fd = openSync(rootPath,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | constants.O_DIRECTORY);
+    const openedStat = fstatSync(fd, {bigint: true});
+    if (!openedStat.isDirectory() || openedStat.uid !== uid) throw new Error('Invalid staging directory owner');
+    ownedRoot = openedStat;
+    fchmodSync(fd, 0o700);
+    const rootStat = fstatSync(fd, {bigint: true});
+    if ((rootStat.mode & 0o077n) !== 0n) throw new Error('Invalid staging directory permissions');
+    const namedStat = lstatSync(rootPath, {bigint: true});
+    if (namedStat.ino !== rootStat.ino || namedStat.dev !== rootStat.dev || namedStat.uid !== rootStat.uid) {
+      ownedRoot = undefined;
+      throw new Error('Staging directory was replaced');
+    }
+    stagingRoot = {fd, ino: rootStat.ino, dev: rootStat.dev, uid: rootStat.uid, name, outputFd};
+    return stagingRoot;
+  } catch (error) {
+    if (ownedRoot) {
+      try {
+        const namedStat = lstatSync(rootPath, {bigint: true});
+        if (namedStat.ino === ownedRoot.ino && namedStat.dev === ownedRoot.dev && namedStat.uid === uid) {
+          rmdirSync(rootPath);
+        }
+      } catch {}
+    }
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch {}
+    }
+    try { closeSync(outputFd); } catch {}
+    throw error;
+  }
+}
+
+function removeStagingRoot() {
+  if (!stagingRoot) return;
+  const {fd, ino, dev, uid, name, outputFd} = stagingRoot;
+  stagingRoot = undefined;
+  const stagingPath = '/proc/self/fd/' + fd;
+  try {
+    for (const name of readdirSync(stagingPath)) {
+      const entryPath = stagingPath + '/' + name;
+      try {
+        if (lstatSync(entryPath, {bigint: true}).uid === uid) unlinkSync(entryPath);
+      } catch {}
+    }
+  } catch {}
+  try {
+    const rootPath = '/proc/self/fd/' + outputFd + '/' + name;
+    const tombPath = rootPath + '-remove';
+    renameSync(rootPath, tombPath);
+    const namedStat = lstatSync(tombPath, {bigint: true});
+    if (namedStat.ino === ino && namedStat.dev === dev && namedStat.uid === uid) rmdirSync(tombPath);
+    else renameSync(tombPath, rootPath);
+  } catch {}
+  try { closeSync(fd); } catch {}
+  try { closeSync(outputFd); } catch {}
+}
 
 function main() {
 const TOTAL = 62_000_000;
@@ -1271,35 +1347,33 @@ function writeSolution(id: string, solution: number[]) {
 }
 function writeSolutionChecked(id: string, solution: number[]) {
   const moves = solution.map(m => faces[moveFaces[m]] + ['', '2', "'"][m % 3]);
-  const outputFd = openSync(outputDir,
+  const {fd: rootFd, outputFd} = getStagingRoot(outputDir);
+  const caseViaRoot = '/proc/self/fd/' + outputFd + '/' + id;
+  mkdirSync(caseViaRoot, {mode: 0o755, recursive: true});
+  const caseFd = openSync(caseViaRoot,
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | constants.O_DIRECTORY);
-  let caseFd;
   try {
-    if (!fstatSync(outputFd).isDirectory()) throw new Error('Case directory is outside the output directory');
-    const caseViaRoot = '/proc/self/fd/' + outputFd + '/' + id;
-    mkdirSync(caseViaRoot, {recursive: true});
-    caseFd = openSync(caseViaRoot,
-      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | constants.O_DIRECTORY);
-    if (!fstatSync(caseFd).isDirectory()) throw new Error('Case directory is outside the output directory');
+    const uid = BigInt(process.getuid());
+    const openedStat = fstatSync(caseFd, {bigint: true});
+    if (!openedStat.isDirectory() || openedStat.uid !== uid) throw new Error('Invalid case directory owner');
+    fchmodSync(caseFd, 0o755);
+    const caseStat = fstatSync(caseFd, {bigint: true});
+    if ((caseStat.mode & 0o022n) !== 0n) throw new Error('Invalid case directory permissions');
+    const namedStat = lstatSync(caseViaRoot, {bigint: true});
+    if (namedStat.ino !== caseStat.ino || namedStat.dev !== caseStat.dev || namedStat.uid !== caseStat.uid) {
+      throw new Error('Case directory was replaced');
+    }
     const casePath = '/proc/self/fd/' + caseFd;
-    const stagingName = '.staging-' + process.pid + '-' + stagingCounter++;
-    mkdirSync(casePath + '/' + stagingName);
-    const stagingFd = openSync(casePath + '/' + stagingName,
-      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | constants.O_DIRECTORY);
+    const temporaryPath = '/proc/self/fd/' + rootFd + '/solution-' + stagingCounter++ + '.tmp';
+    const payload = Buffer.from(moves.join(' ') + '\n', 'utf8');
+    let ownedInode: bigint | undefined;
     try {
-      if (!fstatSync(stagingFd).isDirectory()) throw new Error('Staging directory is outside the output directory');
-      const stagingPath = '/proc/self/fd/' + stagingFd;
-      const temporaryPath = stagingPath + '/solution.txt.tmp';
-      const payload = Buffer.from(moves.join(' ') + '\n', 'utf8');
       const fd = openSync(temporaryPath, 'wx');
-      const ownedInode = fstatSync(fd).ino;
-      const cleanupStaging = () => {
-        try {
-          if (lstatSync(temporaryPath).ino === ownedInode) unlinkSync(temporaryPath);
-        } catch {}
-        try { rmdirSync(casePath + '/' + stagingName); } catch {}
-      };
       try {
+        const tempStat = fstatSync(fd, {bigint: true});
+        if (tempStat.uid !== uid) throw new Error('Invalid staging file owner');
+        ownedInode = tempStat.ino;
+        fchmodSync(fd, 0o644);
         let written = 0;
         while (written < payload.length) {
           const count = writeSync(fd, payload, written, payload.length - written, written);
@@ -1307,29 +1381,25 @@ function writeSolutionChecked(id: string, solution: number[]) {
           written += count;
         }
         if (fstatSync(fd).size !== payload.length) throw new Error('Short write');
-      } catch (error) {
+      } finally {
         closeSync(fd);
-        cleanupStaging();
-        throw error;
       }
-      closeSync(fd);
-      if (lstatSync(temporaryPath).ino !== ownedInode) {
-        cleanupStaging();
+      const tempStat = lstatSync(temporaryPath, {bigint: true});
+      if (tempStat.ino !== ownedInode || tempStat.uid !== uid) {
         throw new Error('Staging file was replaced');
       }
+      renameSync(temporaryPath, casePath + '/solution.txt');
+    } catch (error) {
       try {
-        renameSync(temporaryPath, casePath + '/solution.txt');
-      } catch (error) {
-        cleanupStaging();
-        throw error;
-      }
-      try { rmdirSync(casePath + '/' + stagingName); } catch {}
-    } finally {
-      closeSync(stagingFd);
+        if (ownedInode !== undefined) {
+          const tempStat = lstatSync(temporaryPath, {bigint: true});
+          if (tempStat.ino === ownedInode && tempStat.uid === uid) unlinkSync(temporaryPath);
+        }
+      } catch {}
+      throw error;
     }
   } finally {
-    if (caseFd !== undefined) closeSync(caseFd);
-    closeSync(outputFd);
+    closeSync(caseFd);
   }
 }
 function writeChangedSolutions() {
@@ -1395,11 +1465,18 @@ for (let roundIndex = 0; work < improvementCap(); roundIndex++) {
   if (work === roundStart) break;
   if (!broad) racingSlice = Math.min(SLICE_MAX, racingSlice * 2);
 }
-const unresolved = searches.filter(({search}) => !search.solved);
-for (const [position, {search}] of unresolved.entries()) {
-  const allowance = Math.max(0, TOTAL - work - FIRST_SOLUTION_RESERVE * (unresolved.length - position - 1));
-  work += search.finish(allowance);
-  writeChangedSolutions();
+let pending = searches.filter(({search}) => !search.solved);
+while (pending.length > 0) {
+  const passStartWork = work;
+  for (const {search} of pending) {
+    if (search.solved) continue;
+    const remaining = pending.filter(({search: other}) => !other.solved).length;
+    const allowance = Math.max(0, TOTAL - work - FIRST_SOLUTION_RESERVE * (remaining - 1));
+    work += search.finish(allowance);
+    writeChangedSolutions();
+  }
+  pending = searches.filter(({search}) => !search.solved);
+  if (pending.length === 0 || work >= TOTAL || work === passStartWork) break;
 }
 for (const {id, search} of searches) {
   if (!search.solved) throw new Error(id);
@@ -1412,6 +1489,8 @@ if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.me
     main();
   } catch (error) {
     console.error(error instanceof Error ? error.message : 'Entry failed');
-    process.exit(1);
+    process.exitCode = 1;
+  } finally {
+    removeStagingRoot();
   }
 }
