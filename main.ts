@@ -1466,13 +1466,19 @@ for (let roundIndex = 0; work < improvementCap(); roundIndex++) {
   if (!broad) racingSlice = Math.min(SLICE_MAX, racingSlice * 2);
 }
 let pending = searches.filter(({search}) => !search.solved);
+const reserveLeft = searches.map(() => FIRST_SOLUTION_RESERVE);
 while (pending.length > 0) {
   const passStartWork = work;
-  for (const {search} of pending) {
+  for (const {index, search} of pending) {
     if (search.solved) continue;
-    const remaining = pending.filter(({search: other}) => !other.solved).length;
-    const allowance = Math.max(0, TOTAL - work - FIRST_SOLUTION_RESERVE * (remaining - 1));
-    work += search.finish(allowance);
+    let reservedForOthers = 0;
+    for (const other of pending) {
+      if (other.index !== index && !other.search.solved) reservedForOthers += reserveLeft[other.index];
+    }
+    const allowance = Math.max(0, TOTAL - work - reservedForOthers);
+    const spent = search.finish(allowance);
+    work += spent;
+    reserveLeft[index] = Math.max(0, reserveLeft[index] - spent);
     writeChangedSolutions();
   }
   pending = searches.filter(({search}) => !search.solved);
