@@ -1466,7 +1466,13 @@ for (let roundIndex = 0; work < improvementCap(); roundIndex++) {
   if (!broad) racingSlice = Math.min(SLICE_MAX, racingSlice * 2);
 }
 let pending = searches.filter(({search}) => !search.solved);
-const reserveLeft = searches.map(() => FIRST_SOLUTION_RESERVE);
+// Cap total reserves at the actual remaining budget: opening may already have
+// spent part of the reserve pool, so a fresh full reserve per case could
+// over-reserve and deadlock the pass with credit unused.
+const reservePerCase = pending.length > 0
+  ? Math.min(FIRST_SOLUTION_RESERVE, Math.floor(Math.max(0, TOTAL - work) / pending.length))
+  : 0;
+const reserveLeft = searches.map(() => reservePerCase);
 while (pending.length > 0) {
   const passStartWork = work;
   for (const {index, search} of pending) {
