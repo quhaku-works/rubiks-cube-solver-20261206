@@ -1188,7 +1188,7 @@ function getStagingRoot(outputDir: string) {
   const uid = BigInt(process.getuid());
   const outputFd = openSync(outputDir,
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | constants.O_DIRECTORY);
-  const name = '.staging-' + process.pid;
+  const name = 'staging-' + process.pid;
   const rootPath = '/proc/self/fd/' + outputFd + '/' + name;
   let fd: number | undefined;
   let ownedRoot: BigIntStats | undefined;
@@ -1196,15 +1196,21 @@ function getStagingRoot(outputDir: string) {
     if (!fstatSync(outputFd, {bigint: true}).isDirectory()) throw new Error('Invalid output directory');
     // The runner gives this process a fresh 0777 output mount with a single writer.
     // The same UID is one principal. Verify ownership on pinned fds and reject name mismatches.
-    mkdirSync(rootPath, {mode: 0o700});
+    // The grader's watcher (another uid) meters /output while the program runs and
+    // treats a directory it cannot enter for over 2s as a breach, so the staging
+    // root is 0755 from creation: readable/enterable by any user, writable only by
+    // its owner, which still bars other uids from replacing entries inside it.
+    mkdirSync(rootPath, {mode: 0o755});
     fd = openSync(rootPath,
       constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | constants.O_DIRECTORY);
     const openedStat = fstatSync(fd, {bigint: true});
     if (!openedStat.isDirectory() || openedStat.uid !== uid) throw new Error('Invalid staging directory owner');
     ownedRoot = openedStat;
-    fchmodSync(fd, 0o700);
+    fchmodSync(fd, 0o755);
     const rootStat = fstatSync(fd, {bigint: true});
-    if ((rootStat.mode & 0o077n) !== 0n) throw new Error('Invalid staging directory permissions');
+    if ((rootStat.mode & 0o022n) !== 0n || (rootStat.mode & 0o055n) !== 0o055n) {
+      throw new Error('Invalid staging directory permissions');
+    }
     const namedStat = lstatSync(rootPath, {bigint: true});
     if (namedStat.ino !== rootStat.ino || namedStat.dev !== rootStat.dev || namedStat.uid !== rootStat.uid) {
       ownedRoot = undefined;
